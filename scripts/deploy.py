@@ -1,0 +1,508 @@
+#!/usr/bin/env python3
+import argparse
+import fcntl
+import hashlib
+import ipaddress
+import json
+import os
+from pathlib import Path
+import re
+import secrets
+import shutil
+import subprocess
+import sys
+import tempfile
+import time
+import urllib.request
+from urllib.parse import urlsplit
+
+ROOT = Path(__file__).resolve().parents[1]
+WORK = ROOT / 'qkc'
+BACKEND = WORK / 'blockscout'
+FRONTEND = WORK / 'modernized-qkc-frontend'
+OFFICIAL = 'https://github.com/blockscout/blockscout.git'
+DEFAULT_BACKEND_VERSION = 'v9.0.2'
+POSTGRES_DESTINATION = '/var/lib/postgresql/data'
+
+
+def run(*args, capture=False, cwd=None, env=None):
+    result = subprocess.run([str(value) for value in args], cwd=cwd, env=env, text=True,
+                            stdout=subprocess.PIPE if capture else None, check=True)
+    return result.stdout.strip() if capture else None
+
+
+def write(path, content):
+    path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+    if path.exists() and path.read_text() == content:
+        return
+    with tempfile.NamedTemporaryFile(mode='w', dir=path.parent, delete=False) as temporary:
+        try:
+            temporary.write(content)
+            temporary.close()
+            os.replace(temporary.name, path)
+        finally:
+            Path(temporary.name).unlink(missing_ok=True)
+
+
+def save(path, value):
+    write(path, json.dumps(value, indent=2) + '\n')
+
+
+def env_file(path, values):
+    lines = []
+    for key, value in values.items():
+        value = str(value)
+        if any(character in value for character in "\n\r'\0"):
+            raise ValueError(f'{key} 包含不支持的 env 字符')
+        lines.append(f"{key}='{value}'")
+    write(path, '\n'.join(lines) + '\n')
+
+
+def get(url, timeout=30):
+    request = urllib.request.Request(url, headers={'User-Agent': 'qkc-explorer-deploy'})
+    with urllib.request.urlopen(request, timeout=timeout) as response:
+        return response.read()
+
+
+def validate(config):
+    if not re.fullmatch(r'[A-Za-z0-9.-]+', config['public_host']):
+        raise ValueError('public_host 应为公网 IPv4 或域名，不含协议/端口')
+    ipaddress.IPv4Address(config.get('bind', '0.0.0.0'))
+    if config['frontend'].get('mode', 'build') not in ('build', 'image'):
+        raise ValueError('frontend.mode 必须是 build 或 image')
+    frontend = config['frontend']
+    if frontend.get('mode', 'build') == 'build' and (not frontend.get('repo') or not frontend.get('ref')):
+        raise ValueError('build 模式需填写 frontend.repo 和 frontend.ref')
+    if frontend.get('mode') == 'image' and not frontend.get('image'):
+        raise ValueError('image 模式需填写 frontend.image')
+    timeout = config.get('backend_ready_timeout', 600)
+    if type(timeout) is not int or timeout < 1:
+        raise ValueError('backend_ready_timeout 必须是正整数秒')
+    if not config['shards']:
+        raise ValueError('至少需要一个分片')
+    ports = set()
+    chains = set()
+    for shard in config['shards']:
+        if not isinstance(shard['id'], int) or shard['id'] <= 0 or shard['id'] in chains:
+            raise ValueError('分片 id 必须是唯一的正整数 Chain ID')
+        chains.add(shard['id'])
+        rpc = urlsplit(shard['rpc_url'])
+        if rpc.scheme not in ('http', 'https') or not rpc.hostname or rpc.username or rpc.password:
+            raise ValueError(f'{shard["id"]}: rpc_url 需为无账户密码的 HTTP(S) 地址')
+        if rpc.hostname in ('localhost', '127.0.0.1') and (rpc.scheme != 'http' or rpc.path not in ('', '/') or rpc.query):
+            raise ValueError('回环 RPC 转发仅支持 http://127.0.0.1:端口')
+        for key in ('api_port', 'web_port', 'public_port', 'relay_port'):
+            if key == 'relay_port' and rpc.hostname not in ('localhost', '127.0.0.1'):
+                continue
+            port = shard[key]
+            if not isinstance(port, int) or not 1 <= port <= 65535 or port in ports:
+                raise ValueError(f'{shard["id"]}: {key} 端口非法或重复')
+            ports.add(port)
+        if not isinstance(shard['check_block'], int) or shard['check_block'] < 0:
+            raise ValueError('check_block 必须是非负整数')
+
+
+def repository(path, url, ref):
+    if not path.exists():
+        with tempfile.TemporaryDirectory(prefix='.clone-', dir=path.parent) as temporary:
+            checkout = Path(temporary) / 'source'
+            run('git', 'clone', '--no-checkout', url, checkout)
+            run('git', '-C', checkout, 'checkout', '--detach', ref)
+            checkout.rename(path)
+    origin = run('git', '-C', path, 'remote', 'get-url', 'origin', capture=True)
+    if origin.removesuffix('.git') != url.removesuffix('.git'):
+        raise ValueError(f'{path}: origin 与配置不符')
+    if run('git', '-C', path, 'status', '--porcelain', '--untracked-files=no', capture=True):
+        raise ValueError(f'{path}: 存在已修改源码，请先处理')
+    revision = run('git', '-C', path, 'rev-parse', 'HEAD', capture=True)
+    target = run('git', '-C', path, 'rev-parse', '--verify', ref + '^{commit}', capture=True)
+    if revision != target:
+        raise ValueError(f'{path}: 当前提交与配置 {ref} 不符，请手动切换版本')
+    return revision
+
+
+def ensure_image(image):
+    result = subprocess.run(['docker', 'image', 'inspect', image], stdout=subprocess.DEVNULL,
+                            stderr=subprocess.DEVNULL)
+    if result.returncode != 0:
+        run('docker', 'pull', image)
+
+
+def prepare_backend(config):
+    version = config.get('backend_version', DEFAULT_BACKEND_VERSION)
+    if version == 'latest-stable':
+        release = json.loads(get('https://api.github.com/repos/blockscout/blockscout/releases/latest'))
+        if release['draft'] or release['prerelease']:
+            raise ValueError('GitHub 返回了非正式版')
+        version = release['tag_name']
+    if not re.fullmatch(r'v?\d+\.\d+\.\d+', version):
+        raise ValueError('backend_version 必须是正式版号，例如 v9.0.2')
+    version = 'v' + version.lstrip('v')
+    image = 'ghcr.io/blockscout/blockscout:' + version[1:]
+    try:
+        ensure_image(image)
+    except subprocess.CalledProcessError:
+        raise ValueError(f'无法拉取后端镜像 {image}，请检查镜像仓库或配置一个可用版本') from None
+    revision = repository(BACKEND, OFFICIAL, version)
+    for relative in ('docker-compose/geth.yml', 'docker-compose/services/backend.yml', 'docker-compose/services/db.yml'):
+        if not (BACKEND / relative).is_file():
+            raise ValueError(f'官方版本缺少 {relative}，需要适配模板')
+    return version, revision
+
+
+def backend_env(network, shard):
+    return BACKEND / 'docker-compose/qkc-env' / network / f'{shard["id"]}.env'
+
+
+def postgres_path(network, shard):
+    return WORK / 'data' / network / str(shard['id']) / 'postgres'
+
+
+def backend_project(network, shard):
+    return f'qkc-{network}-{shard["id"]}'
+
+
+def project_resources(project, resource):
+    return run('docker', resource, 'ls', '-q', '--filter',
+               f'label=com.docker.compose.project={project}',
+               *(['--all'] if resource == 'container' else []), capture=True).splitlines()
+
+
+def read_env(path):
+    values = {}
+    for line in path.read_text().splitlines():
+        key, _, value = line.partition('=')
+        values[key] = value.strip("'")
+    return values
+
+
+def backend_command(network, shard, *args, capture=False):
+    source = backend_env(network, shard)
+    managed_keys = set(read_env(source)) | {'COMPOSE_PROFILES'}
+    env = {key: value for key, value in os.environ.items() if key not in managed_keys}
+    return run('docker', 'compose', '-p', backend_project(network, shard),
+               '--project-directory', BACKEND / 'docker-compose', '--env-file', source,
+               '-f', BACKEND / 'docker-compose/geth.yml', '-f', BACKEND / 'docker-compose/qkc-shard.yml',
+               *args, capture=capture, env=env)
+
+
+def web_command(directory, *args):
+    run('docker', 'compose', '-p', f'qkc-{directory.name}-web', '--env-file', '/dev/null',
+        '--project-directory', directory / 'web', '-f', directory / 'web/compose.json', *args)
+
+
+def gateway_address(config):
+    if not any(urlsplit(shard['rpc_url']).hostname in ('localhost', '127.0.0.1') for shard in config['shards']):
+        return ''
+    gateway = config.get('rpc_gateway')
+    if not gateway:
+        interfaces = json.loads(run('ip', '-j', '-4', 'addr', 'show', 'dev', 'docker0', capture=True))
+        gateway = next((address['local'] for interface in interfaces for address in interface['addr_info'] if address['family'] == 'inet'), '')
+    ipaddress.IPv4Address(gateway)
+    return gateway
+
+
+def generate_backend(network, config, version, gateway):
+    write(BACKEND / 'docker-compose/qkc-shard.yml', (ROOT / 'templates/qkc-shard.yml').read_text())
+    for shard in config['shards']:
+        rpc = urlsplit(shard['rpc_url'])
+        relay = rpc.hostname in ('localhost', '127.0.0.1')
+        shard['use_relay'] = relay
+        shard['effective_rpc_url'] = f'http://{gateway}:{shard["relay_port"]}' if relay else shard['rpc_url']
+        data = postgres_path(network, shard)
+        source = backend_env(network, shard)
+        if source.exists():
+            old = read_env(source)
+            if old.get('PG_DATA') != str(data) or not old.get('DB_PASSWORD') or not old.get('SECRET_KEY_BASE'):
+                raise ValueError(f'{source}: 数据目录或凭据与现有部署不符')
+            password, secret = old['DB_PASSWORD'], old['SECRET_KEY_BASE']
+        else:
+            if data.exists() and any(data.iterdir()):
+                raise ValueError(f'{shard["id"]}: 已有数据库但缺少原凭据')
+            password, secret = secrets.token_hex(32), secrets.token_hex(64)
+        env_file(source, {
+            'COMPOSE_PROJECT_NAME': backend_project(network, shard), 'DOCKER_TAG': version.lstrip('v'),
+            'DOCKER_REPO': 'blockscout', 'SHARD_ID': shard['id'], 'RPC_URL': shard['effective_rpc_url'],
+            'RPC_GATEWAY': gateway, 'RPC_PORT': rpc.port or 80, 'RELAY_PORT': shard.get('relay_port', 28545),
+            'API_PORT': shard['api_port'], 'PG_DATA': data,
+            'DB_PASSWORD': password, 'SECRET_KEY_BASE': secret})
+        data.mkdir(parents=True, exist_ok=True)
+
+
+def generate_web(network, directory, config, image):
+    web = {'name': f'qkc-{network}-web', 'services': {}}
+    caddy = ['{\n admin off\n auto_https off\n}\n']
+    for shard in config['shards']:
+        chain = str(shard['id'])
+        frontend_env = directory / 'web' / f'{chain}.env'
+        env_file(frontend_env, {
+            'HOSTNAME': '127.0.0.1', 'PORT': shard['web_port'],
+            'NEXT_PUBLIC_APP_PROTOCOL': 'http', 'NEXT_PUBLIC_APP_HOST': config['public_host'],
+            'NEXT_PUBLIC_APP_PORT': shard['public_port'], 'NEXT_PUBLIC_API_PROTOCOL': 'http',
+            'NEXT_PUBLIC_API_HOST': config['public_host'], 'NEXT_PUBLIC_API_PORT': shard['public_port'],
+            'NEXT_PUBLIC_API_WEBSOCKET_PROTOCOL': 'ws', 'NEXT_PUBLIC_NETWORK_ID': chain,
+            'NEXT_PUBLIC_NETWORK_NAME': shard['name'], 'NEXT_PUBLIC_NETWORK_SHORT_NAME': f'QKC {chain}',
+            'NEXT_PUBLIC_NETWORK_CURRENCY_NAME': 'QuarkChain', 'NEXT_PUBLIC_NETWORK_CURRENCY_SYMBOL': 'QKC',
+            'NEXT_PUBLIC_NETWORK_CURRENCY_DECIMALS': '18', 'NEXT_PUBLIC_NETWORK_VERIFICATION_TYPE': 'mining',
+            'NEXT_PUBLIC_IS_TESTNET': str(config.get('is_testnet', True)).lower(),
+            'NEXT_PUBLIC_INTERNAL_TXS_ENABLED': 'false', 'NEXT_PUBLIC_HOMEPAGE_CHARTS': '[]'})
+        web['services'][f'web-{chain}'] = {
+            'image': image, 'pull_policy': 'never',
+            'network_mode': 'host', 'restart': 'unless-stopped', 'env_file': [str(frontend_env)]}
+        caddy.append(f'http://:{shard["public_port"]} {{\n bind {config.get("bind", "0.0.0.0")}\n @backend path /api /api/* /socket /socket/*\n handle @backend {{\n reverse_proxy 127.0.0.1:{shard["api_port"]}\n }}\n handle {{\n reverse_proxy 127.0.0.1:{shard["web_port"]}\n }}\n}}\n')
+    proxy_config = '\n'.join(caddy)
+    web['services']['proxy'] = {'image': 'caddy:2-alpine', 'network_mode': 'host', 'restart': 'unless-stopped',
+                               'labels': {'org.quarkchain.explorer.config': hashlib.sha256(proxy_config.encode()).hexdigest()},
+                               'volumes': [f'{directory}/web/Caddyfile:/etc/caddy/Caddyfile:ro']}
+    write(directory / 'web/Caddyfile', proxy_config)
+    save(directory / 'web/compose.json', web)
+
+
+def prepare_frontend(config):
+    frontend = config['frontend']
+    if frontend.get('mode', 'build') == 'image':
+        ensure_image(frontend['image'])
+        return frontend['image'], None
+    revision = repository(FRONTEND, frontend['repo'], frontend['ref'])
+    image = f'qkc-explorer-frontend:{revision}'
+    if subprocess.run(['docker', 'image', 'inspect', image], stdout=subprocess.DEVNULL,
+                      stderr=subprocess.DEVNULL).returncode != 0:
+        print('Buildx 构建前端一次，所有分片复用同一镜像', flush=True)
+        run('bash', ROOT / 'scripts/ensure-tools.sh', 'buildx')
+        run('docker', 'buildx', 'build', '--load', '--progress=plain', '--build-arg',
+            f'GIT_COMMIT_SHA={revision}', '-t', image, FRONTEND)
+    return image, revision
+
+
+def up(network, directory, config, manifest):
+    validate(config)
+    if manifest is None:
+        projects = [backend_project(network, shard) for shard in config['shards']] + [f'qkc-{network}-web']
+        for project in projects:
+            if any(project_resources(project, resource) for resource in ('container', 'volume', 'network')):
+                raise ValueError(f'{project}: 已有其他部署资源，不能接管')
+        manifest = {}
+    else:
+        old_ids = {shard['id'] for shard in manifest['config']['shards']}
+        if old_ids != {shard['id'] for shard in config['shards']}:
+            raise ValueError('已有部署的分片集合变了，请使用独立网络名或先卸载原部署')
+
+    if manifest.get('backend_version') and config.get('backend_version') == 'latest-stable':
+        config['backend_version'] = manifest['backend_version']
+    manifest.update(phase='preparing', config=config)
+    save(directory / 'manifest.json', manifest)
+
+    version, backend_sha = prepare_backend(config)
+    gateway = gateway_address(config)
+    generate_backend(network, config, version, gateway)
+    manifest.update(phase='backend-starting', backend_version=version, backend_sha=backend_sha)
+    save(directory / 'manifest.json', manifest)
+    for shard in config['shards']:
+        backend_command(network, shard, 'config', '--quiet')
+        if shard['use_relay']:
+            backend_command(network, shard, '--profile', 'relay', 'up', '-d', 'rpc-forward')
+        elif backend_command(network, shard, '--profile', 'relay', 'ps', '-q', 'rpc-forward', capture=True):
+            backend_command(network, shard, '--profile', 'relay', 'stop', 'rpc-forward')
+        print(f'检查分片 {shard["id"]} RPC 并启动后端', flush=True)
+        backend_command(network, shard, '--profile', 'tools', 'run', '--rm', '--no-deps', 'rpc-check')
+        backend_command(network, shard, 'up', '-d', 'backend')
+
+    deadline = time.monotonic() + config.get('backend_ready_timeout', 600)
+    for shard in config['shards']:
+        print(f'等待分片 {shard["id"]} 后端完成迁移和索引', flush=True)
+        wait_for_backend(network, shard, deadline)
+    manifest['phase'] = 'backend-ready'
+    save(directory / 'manifest.json', manifest)
+
+    image, revision = prepare_frontend(config)
+    generate_web(network, directory, config, image)
+    manifest.update(frontend_image=image, frontend_sha=revision)
+    save(directory / 'manifest.json', manifest)
+    web_command(directory, 'config', '--quiet')
+    web_command(directory, 'up', '-d')
+    manifest['phase'] = 'started'
+    save(directory / 'manifest.json', manifest)
+    status(network, directory, config)
+    for shard in config['shards']:
+        print(f'{shard["id"]}: http://{config["public_host"]}:{shard["public_port"]}')
+
+
+def status(network, directory, config):
+    for shard in config['shards']:
+        if backend_env(network, shard).exists():
+            print(f'分片 {shard["id"]}', flush=True)
+            backend_command(network, shard, '--profile', 'relay', 'ps', '-a')
+    if (directory / 'web/compose.json').exists():
+        web_command(directory, 'ps', '-a')
+
+
+def rpc_block(network, shard):
+    code = (
+        'import json,sys,urllib.request; '
+        'req=urllib.request.Request(sys.argv[1],data=sys.argv[2].encode(),headers={"Content-Type":"application/json"}); '
+        'print(json.dumps(json.load(urllib.request.urlopen(req,timeout=15))["result"]))'
+    )
+    payload = json.dumps({'jsonrpc': '2.0', 'id': 1, 'method': 'eth_getBlockByNumber',
+                          'params': [hex(shard['check_block']), False]})
+    block = json.loads(run('docker', 'run', '--rm', '--network', backend_project(network, shard) + '_default',
+                           'python:3.12-alpine', 'python', '-c', code, shard['effective_rpc_url'], payload, capture=True))
+    if not block:
+        raise ValueError(f'{shard["id"]}: RPC 尚无验收区块 {shard["check_block"]}')
+    return block
+
+
+def check_block(origin, shard, block):
+    url = f'{origin}/api/v2/blocks/{shard["check_block"]}'
+    result = json.loads(get(url, timeout=5))
+    if (result['hash'].lower() != block['hash'].lower()
+            or int(result['height']) != int(block['number'], 16)
+            or int(result['transactions_count']) != len(block['transactions'])):
+        raise ValueError('区块高度、哈希或交易数不匹配')
+    return result['hash']
+
+
+def wait_for_backend(network, shard, deadline):
+    origin = f'http://127.0.0.1:{shard["api_port"]}'
+    block = None
+    while True:
+        try:
+            if block is None:
+                block = rpc_block(network, shard)
+            block_hash = check_block(origin, shard, block)
+            print(f'{shard["id"]}: 后端验收通过 {block_hash}', flush=True)
+            return
+        except (OSError, ValueError, KeyError, TypeError, subprocess.CalledProcessError) as error:
+            if time.monotonic() >= deadline:
+                raise ValueError(f'{shard["id"]}: 等待后端超时，{error}。修复后重新运行启动命令') from None
+            time.sleep(3)
+
+
+def check(config, network, public):
+    failures = []
+    for shard in config['shards']:
+        try:
+            block = rpc_block(network, shard)
+            origin = (f'http://{config["public_host"]}:{shard["public_port"]}' if public
+                      else f'http://127.0.0.1:{shard["api_port"]}')
+            block_hash = check_block(origin, shard, block)
+            if public and b'<html' not in get(f'{origin}/block/{shard["check_block"]}').lower():
+                raise ValueError('前端没有返回 HTML')
+            print(f'{shard["id"]}: {"公网 API 与 HTML" if public else "API"} 验收通过 {block_hash}', flush=True)
+        except (ValueError, KeyError, OSError, subprocess.CalledProcessError, TypeError) as error:
+            failures.append(str(shard['id']))
+            print(f'{shard["id"]}: 验收失败，{error}', file=sys.stderr)
+    if failures:
+        raise ValueError('未通过分片: ' + ', '.join(failures))
+
+
+def remove_tree(path):
+    if not path.exists() and not path.is_symlink():
+        return
+    if path.resolve() != path or not path.is_relative_to(WORK):
+        raise ValueError(f'拒绝删除部署目录之外或经过符号链接的路径: {path}')
+    shutil.rmtree(path)
+
+
+def remove_postgres(network, shard):
+    data = postgres_path(network, shard)
+    try:
+        remove_tree(data)
+    except PermissionError:
+        # PostgreSQL owns the bind-mounted files when deployment uses the Docker group.
+        run('docker', 'run', '--rm', '--network', 'none', '--user', '0:0', '--entrypoint', '/bin/sh',
+            '--mount', f'type=bind,source={data},target={POSTGRES_DESTINATION}', 'postgres:17',
+            '-ec', f'find {POSTGRES_DESTINATION} -mindepth 1 -delete')
+        remove_tree(data)
+
+
+def uninstall(network, directory, config):
+    projects = [f'qkc-{network}-web'] + [backend_project(network, shard) for shard in config['shards']]
+    for project in projects:
+        for resource, flags in (('container', ['-f']), ('network', []), ('volume', [])):
+            ids = project_resources(project, resource)
+            if ids:
+                run('docker', resource, 'rm', *flags, *ids)
+
+    for shard in config['shards']:
+        remove_postgres(network, shard)
+    remove_tree(WORK / 'data' / network)
+    envs = BACKEND / 'docker-compose/qkc-env'
+    remove_tree(envs / network)
+    remove_tree(directory)
+    if not any((WORK / 'deployments').glob('*/manifest.json')):
+        (BACKEND / 'docker-compose/qkc-shard.yml').unlink(missing_ok=True)
+        (WORK / '.deploy.lock').unlink(missing_ok=True)
+    for parent in (envs, WORK / 'deployments', WORK / 'data'):
+        if parent.is_dir() and not any(parent.iterdir()):
+            parent.rmdir()
+    print(f'已卸载 {network}，删除该网络的数据库、卷和生成配置。')
+
+
+def main():
+    parser = argparse.ArgumentParser(description='部署或卸载 QKC 浏览器')
+    parser.add_argument('network')
+    parser.add_argument('action', nargs='?', default='up', choices=['up', 'uninstall', 'status', 'logs', 'check', 'down'])
+    parser.add_argument('--public', action='store_true')
+    args = parser.parse_args()
+    network = args.network
+    if not re.fullmatch(r'[a-z][a-z0-9-]*', network):
+        raise ValueError('非法网络名')
+    directory = WORK / 'deployments' / network
+    lock = os.open(ROOT, os.O_RDONLY | os.O_DIRECTORY)
+    try:
+        fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        manifest_path = directory / 'manifest.json'
+        manifest = json.loads(manifest_path.read_text()) if manifest_path.is_file() else None
+        if args.action == 'up':
+            source = ROOT / 'networks' / f'{network}.local.json'
+            if not source.exists():
+                source = ROOT / 'networks' / f'{network}.json'
+            config = json.loads(source.read_text())
+            WORK.mkdir(mode=0o700, exist_ok=True)
+            up(network, directory, config, manifest)
+        elif manifest is None and args.action == 'uninstall':
+            print(f'{network} 没有已登记的部署')
+        elif manifest is None:
+            raise ValueError(f'{network} 没有已登记的部署，请先运行启动命令')
+        elif args.action == 'uninstall':
+            uninstall(network, directory, manifest['config'])
+        elif args.action == 'status':
+            print('部署阶段: ' + manifest['phase'], flush=True)
+            status(network, directory, manifest['config'])
+        elif args.action == 'check':
+            check(manifest['config'], network, args.public)
+        else:
+            manage(network, directory, manifest['config'], args.action)
+    finally:
+        os.close(lock)
+
+
+def manage(network, directory, config, action):
+    failures = []
+    if (directory / 'web/compose.json').exists():
+        try:
+            web_command(directory, *(['logs', '--tail', '100'] if action == 'logs' else ['down']))
+        except subprocess.CalledProcessError:
+            failures.append('web')
+    for shard in config['shards']:
+        if backend_env(network, shard).exists():
+            try:
+                command = ('--profile', 'relay', 'logs', '--tail', '100') if action == 'logs' else (
+                    '--profile', 'relay', '--profile', 'tools', 'down')
+                backend_command(network, shard, *command)
+            except subprocess.CalledProcessError:
+                failures.append(str(shard['id']))
+    if failures:
+        raise ValueError('命令失败项目: ' + ', '.join(failures))
+
+
+if __name__ == '__main__':
+    os.umask(0o077)
+    try:
+        main()
+    except subprocess.CalledProcessError as error:
+        print(f'外部命令失败（退出码 {error.returncode}）。修复后重新执行原命令。', file=sys.stderr)
+        sys.exit(1)
+    except (ValueError, KeyError, OSError) as error:
+        print(f'部署失败: {error}', file=sys.stderr)
+        sys.exit(1)

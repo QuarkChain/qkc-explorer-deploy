@@ -1,0 +1,5 @@
+/.idea/
+/.state/
+/qkc/
+/networks/*.local.json
+__pycache__/

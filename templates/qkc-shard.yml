@@ -1,0 +1,71 @@
+services:
+  rpc-forward:
+    image: alpine/socat
+    profiles: [relay]
+    network_mode: host
+    restart: unless-stopped
+    command:
+      - "TCP4-LISTEN:${RELAY_PORT:-28545},bind=${RPC_GATEWAY:-127.0.0.1},reuseaddr,fork"
+      - "TCP4:127.0.0.1:${RPC_PORT:-8545}"
+  rpc-check:
+    image: python:3.12-alpine
+    profiles: [tools]
+    environment:
+      RPC_URL: ${RPC_URL:?missing RPC_URL}
+      CHAIN_ID: ${SHARD_ID:?missing SHARD_ID}
+    command:
+      - python
+      - -c
+      - |
+        import json, os, urllib.request
+        request = urllib.request.Request(os.environ['RPC_URL'], data=b'{"jsonrpc":"2.0","id":1,"method":"eth_chainId","params":[]}', headers={'Content-Type':'application/json'})
+        result = json.load(urllib.request.urlopen(request, timeout=15))
+        actual = int(result['result'], 16)
+        expected = int(os.environ['CHAIN_ID'])
+        if actual != expected:
+            raise SystemExit(f'RPC chainId mismatch: expected {expected}, got {actual}')
+        print(f'RPC chainId OK: {actual}')
+  db-init:
+    volumes: !override
+      - "${PG_DATA:?missing PG_DATA}:/var/lib/postgresql/data"
+  db:
+    container_name: "${COMPOSE_PROJECT_NAME}-db"
+    ports: !reset []
+    environment:
+      POSTGRES_PASSWORD: ${DB_PASSWORD:?missing DB_PASSWORD}
+    volumes: !override
+      - "${PG_DATA}:/var/lib/postgresql/data"
+  redis-db:
+    container_name: "${COMPOSE_PROJECT_NAME}-redis"
+    volumes: !override
+      - qkc-redis:/data
+  backend:
+    pull_policy: missing
+    container_name: "${COMPOSE_PROJECT_NAME}-backend"
+    depends_on:
+      db:
+        condition: service_healthy
+      redis-db:
+        condition: service_started
+    ports: !override
+      - "127.0.0.1:${API_PORT:?missing API_PORT}:4000"
+    volumes: !override
+      - qkc-dets:/app/dets
+      - qkc-logs:/app/logs
+    environment:
+      CHAIN_ID: ${SHARD_ID}
+      COIN: QKC
+      ETHEREUM_JSONRPC_HTTP_URL: ${RPC_URL}
+      ETHEREUM_JSONRPC_TRACE_URL: ""
+      INDEXER_DISABLE_INTERNAL_TRANSACTIONS_FETCHER: "true"
+      INDEXER_DISABLE_PENDING_TRANSACTIONS_FETCHER: "true"
+      DATABASE_URL: "postgresql://blockscout:${DB_PASSWORD}@db:5432/blockscout"
+      SECRET_KEY_BASE: ${SECRET_KEY_BASE:?missing SECRET_KEY_BASE}
+      DISABLE_FILE_LOGGING: "true"
+      NFT_MEDIA_HANDLER_ENABLED: "false"
+      NFT_MEDIA_HANDLER_REMOTE_DISPATCHER_NODE_MODE_ENABLED: "false"
+      RELEASE_DISTRIBUTION: none
+volumes:
+  qkc-redis:
+  qkc-dets:
+  qkc-logs:
