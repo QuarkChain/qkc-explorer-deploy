@@ -23,6 +23,8 @@ FRONTEND = WORK / 'modernized-qkc-frontend'
 OFFICIAL = 'https://github.com/blockscout/blockscout.git'
 DEFAULT_BACKEND_VERSION = 'v9.0.2'
 POSTGRES_DESTINATION = '/var/lib/postgresql/data'
+PROXY_IMAGE = 'caddy:2-alpine'
+IMAGE_RECORD = WORK / 'images.json'
 
 
 def run(*args, capture=False, cwd=None, env=None):
@@ -121,14 +123,45 @@ def repository(path, url, ref):
     return revision
 
 
-def ensure_image(image):
-    result = subprocess.run(['docker', 'image', 'inspect', image], stdout=subprocess.DEVNULL,
-                            stderr=subprocess.DEVNULL)
-    if result.returncode != 0:
+def image_id(image):
+    result = subprocess.run(['docker', 'image', 'inspect', '--format', '{{.Id}}', image],
+                            capture_output=True, text=True)
+    if result.returncode == 0:
+        return result.stdout.strip()
+    if 'No such image:' in result.stderr or 'No such object:' in result.stderr:
+        return None
+    raise ValueError(f'无法检查 Docker 镜像 {image}: {result.stderr.strip()}')
+
+
+def image_records():
+    return json.loads(IMAGE_RECORD.read_text()) if IMAGE_RECORD.is_file() else {}
+
+
+def register_image(network, image, previous_id):
+    records = image_records()
+    if previous_id is None:
+        installed_id = image_id(image)
+        if installed_id is None:
+            raise ValueError(f'未找到刚安装的镜像 {image}')
+        records[image] = {'id': installed_id, 'networks': [network]}
+    elif image in records and records[image]['id'] == previous_id:
+        networks = records[image]['networks']
+        if network in networks:
+            return
+        networks.append(network)
+    else:
+        return
+    save(IMAGE_RECORD, records)
+
+
+def ensure_image(network, image):
+    previous_id = image_id(image)
+    if previous_id is None:
         run('docker', 'pull', image)
+    register_image(network, image, previous_id)
 
 
-def prepare_backend(config):
+def prepare_backend(network, config):
     version = config.get('backend_version', DEFAULT_BACKEND_VERSION)
     if version == 'latest-stable':
         release = json.loads(get('https://api.github.com/repos/blockscout/blockscout/releases/latest'))
@@ -140,7 +173,7 @@ def prepare_backend(config):
     version = 'v' + version.lstrip('v')
     image = 'ghcr.io/blockscout/blockscout:' + version[1:]
     try:
-        ensure_image(image)
+        ensure_image(network, image)
     except subprocess.CalledProcessError:
         raise ValueError(f'无法拉取后端镜像 {image}，请检查镜像仓库或配置一个可用版本') from None
     revision = repository(BACKEND, OFFICIAL, version)
@@ -251,26 +284,27 @@ def generate_web(network, directory, config, image):
             'network_mode': 'host', 'restart': 'unless-stopped', 'env_file': [str(frontend_env)]}
         caddy.append(f'http://:{shard["public_port"]} {{\n bind {config.get("bind", "0.0.0.0")}\n @backend path /api /api/* /socket /socket/*\n handle @backend {{\n reverse_proxy 127.0.0.1:{shard["api_port"]}\n }}\n handle {{\n reverse_proxy 127.0.0.1:{shard["web_port"]}\n }}\n}}\n')
     proxy_config = '\n'.join(caddy)
-    web['services']['proxy'] = {'image': 'caddy:2-alpine', 'network_mode': 'host', 'restart': 'unless-stopped',
+    web['services']['proxy'] = {'image': PROXY_IMAGE, 'network_mode': 'host', 'restart': 'unless-stopped',
                                'labels': {'org.quarkchain.explorer.config': hashlib.sha256(proxy_config.encode()).hexdigest()},
                                'volumes': [f'{directory}/web/Caddyfile:/etc/caddy/Caddyfile:ro']}
     write(directory / 'web/Caddyfile', proxy_config)
     save(directory / 'web/compose.json', web)
 
 
-def prepare_frontend(config):
+def prepare_frontend(network, config):
     frontend = config['frontend']
     if frontend.get('mode', 'build') == 'image':
-        ensure_image(frontend['image'])
+        ensure_image(network, frontend['image'])
         return frontend['image'], None
     revision = repository(FRONTEND, frontend['repo'], frontend['ref'])
     image = f'qkc-explorer-frontend:{revision}'
-    if subprocess.run(['docker', 'image', 'inspect', image], stdout=subprocess.DEVNULL,
-                      stderr=subprocess.DEVNULL).returncode != 0:
+    previous_id = image_id(image)
+    if previous_id is None:
         print('Buildx 构建前端一次，所有分片复用同一镜像', flush=True)
         run('bash', ROOT / 'scripts/ensure-tools.sh', 'buildx')
         run('docker', 'buildx', 'build', '--load', '--progress=plain', '--build-arg',
             f'GIT_COMMIT_SHA={revision}', '-t', image, FRONTEND)
+    register_image(network, image, previous_id)
     return image, revision
 
 
@@ -292,20 +326,26 @@ def up(network, directory, config, manifest):
     manifest.update(phase='preparing', config=config)
     save(directory / 'manifest.json', manifest)
 
-    version, backend_sha = prepare_backend(config)
+    version, backend_sha = prepare_backend(network, config)
     gateway = gateway_address(config)
     generate_backend(network, config, version, gateway)
     manifest.update(phase='backend-starting', backend_version=version, backend_sha=backend_sha)
     save(directory / 'manifest.json', manifest)
     for shard in config['shards']:
-        backend_command(network, shard, 'config', '--quiet')
+        resolved = json.loads(backend_command(network, shard, '--profile', 'relay', '--profile', 'tools',
+                                               'config', '--format', 'json', capture=True))
+        services = ['backend', 'db', 'db-init', 'redis-db', 'rpc-check']
         if shard['use_relay']:
-            backend_command(network, shard, '--profile', 'relay', 'up', '-d', 'rpc-forward')
+            services.append('rpc-forward')
+        for image in dict.fromkeys(resolved['services'][service]['image'] for service in services):
+            ensure_image(network, image)
+        if shard['use_relay']:
+            backend_command(network, shard, '--profile', 'relay', 'up', '-d', '--pull', 'never', 'rpc-forward')
         elif backend_command(network, shard, '--profile', 'relay', 'ps', '-q', 'rpc-forward', capture=True):
             backend_command(network, shard, '--profile', 'relay', 'stop', 'rpc-forward')
         print(f'检查分片 {shard["id"]} RPC 并启动后端', flush=True)
-        backend_command(network, shard, '--profile', 'tools', 'run', '--rm', '--no-deps', 'rpc-check')
-        backend_command(network, shard, 'up', '-d', 'backend')
+        backend_command(network, shard, '--profile', 'tools', 'run', '--rm', '--no-deps', '--pull', 'never', 'rpc-check')
+        backend_command(network, shard, 'up', '-d', '--pull', 'never', 'backend')
 
     deadline = time.monotonic() + config.get('backend_ready_timeout', 600)
     for shard in config['shards']:
@@ -314,12 +354,13 @@ def up(network, directory, config, manifest):
     manifest['phase'] = 'backend-ready'
     save(directory / 'manifest.json', manifest)
 
-    image, revision = prepare_frontend(config)
+    image, revision = prepare_frontend(network, config)
+    ensure_image(network, PROXY_IMAGE)
     generate_web(network, directory, config, image)
     manifest.update(frontend_image=image, frontend_sha=revision)
     save(directory / 'manifest.json', manifest)
     web_command(directory, 'config', '--quiet')
-    web_command(directory, 'up', '-d')
+    web_command(directory, 'up', '-d', '--pull', 'never')
     manifest['phase'] = 'started'
     save(directory / 'manifest.json', manifest)
     status(network, directory, config)
@@ -344,7 +385,8 @@ def rpc_block(network, shard):
     )
     payload = json.dumps({'jsonrpc': '2.0', 'id': 1, 'method': 'eth_getBlockByNumber',
                           'params': [hex(shard['check_block']), False]})
-    block = json.loads(run('docker', 'run', '--rm', '--network', backend_project(network, shard) + '_default',
+    ensure_image(network, 'python:3.12-alpine')
+    block = json.loads(run('docker', 'run', '--rm', '--pull', 'never', '--network', backend_project(network, shard) + '_default',
                            'python:3.12-alpine', 'python', '-c', code, shard['effective_rpc_url'], payload, capture=True))
     if not block:
         raise ValueError(f'{shard["id"]}: RPC 尚无验收区块 {shard["check_block"]}')
@@ -409,10 +451,33 @@ def remove_postgres(network, shard):
         remove_tree(data)
     except PermissionError:
         # PostgreSQL owns the bind-mounted files when deployment uses the Docker group.
-        run('docker', 'run', '--rm', '--network', 'none', '--user', '0:0', '--entrypoint', '/bin/sh',
+        ensure_image(network, 'postgres:17')
+        run('docker', 'run', '--rm', '--pull', 'never', '--network', 'none', '--user', '0:0', '--entrypoint', '/bin/sh',
             '--mount', f'type=bind,source={data},target={POSTGRES_DESTINATION}', 'postgres:17',
             '-ec', f'find {POSTGRES_DESTINATION} -mindepth 1 -delete')
         remove_tree(data)
+
+
+def remove_images(network):
+    records = image_records()
+    for image, record in list(records.items()):
+        if network not in record['networks']:
+            continue
+        remaining = [name for name in record['networks'] if name != network]
+        if remaining:
+            record['networks'] = remaining
+        elif image_id(image) != record['id']:
+            del records[image]
+        elif run('docker', 'container', 'ls', '--all', '--quiet', '--filter',
+                 f'ancestor={record["id"]}', capture=True):
+            print(f'镜像仍有容器引用，保留 {image}', flush=True)
+            continue
+        else:
+            run('docker', 'image', 'rm', image)
+            del records[image]
+        save(IMAGE_RECORD, records)
+    if not records:
+        IMAGE_RECORD.unlink(missing_ok=True)
 
 
 def uninstall(network, directory, config):
@@ -428,6 +493,7 @@ def uninstall(network, directory, config):
     remove_tree(WORK / 'data' / network)
     envs = BACKEND / 'docker-compose/qkc-env'
     remove_tree(envs / network)
+    remove_images(network)
     remove_tree(directory)
     if not any((WORK / 'deployments').glob('*/manifest.json')):
         (BACKEND / 'docker-compose/qkc-shard.yml').unlink(missing_ok=True)
@@ -435,7 +501,7 @@ def uninstall(network, directory, config):
     for parent in (envs, WORK / 'deployments', WORK / 'data'):
         if parent.is_dir() and not any(parent.iterdir()):
             parent.rmdir()
-    print(f'已卸载 {network}，删除该网络的数据库、卷和生成配置。')
+    print(f'已卸载 {network}，清理该网络的容器、卷、数据库、生成配置和可删除的镜像。')
 
 
 def main():
@@ -461,6 +527,7 @@ def main():
             WORK.mkdir(mode=0o700, exist_ok=True)
             up(network, directory, config, manifest)
         elif manifest is None and args.action == 'uninstall':
+            remove_images(network)
             print(f'{network} 没有已登记的部署')
         elif manifest is None:
             raise ValueError(f'{network} 没有已登记的部署，请先运行启动命令')
