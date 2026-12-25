@@ -17,24 +17,24 @@
 
 QKC 节点需要已经运行，并且能提供各分片 RPC。目标是 Linux。Ubuntu 24.04 缺少 Git、Python、Docker 或 Compose 时，入口会通过 Ubuntu 软件源安装。其他 Linux 按提示准备环境。Compose 需要 2.24.4 或更新版本。前端需要现场编译时才检查 Buildx。
 
-先取得部署仓库，然后配置当前机器的地址。
+取得部署仓库后即可启动，脚本会通过公网 IP 查询服务自动探测当前机器的公网 IPv4。
 
 ```bash
 cd qkc-explorer-deploy
-cp networks/devnet.json networks/devnet.local.json
-# 编辑 devnet.local.json 的公网 IP 和各分片 RPC
 ./deploy.sh devnet
 ```
 
-`networks/devnet.local.json` 优先于 `networks/devnet.json`，由 Git 忽略。公开测试网和主网可以各用一份配置，填真实的 Chain ID、RPC 和访问端口，再用对应网络名启动。示例端口和公网 IP 按服务器实际情况修改。
+共享的网络配置保存 Chain ID、RPC 和访问端口，不固定部署机器的公网 IP。自动探测依次使用 api.ipify.org 和 checkip.amazonaws.com；使用域名、入口地址与出口 IP 不同或探测失败时，可运行 `PUBLIC_HOST=explorer.example.com ./deploy.sh devnet` 指定访问地址，只填 IP 或域名，不含协议和端口。解析后的地址保存在本地部署记录中，后续启动会重新解析。
+
+需要自定义网络参数时，复制 `networks/devnet.json` 为 `networks/devnet.local.json` 后修改。后者优先且由 Git 忽略，也兼容通过 `public_host` 显式指定访问地址；`PUBLIC_HOST` 环境变量优先级最高。公开测试网和主网可以各用一份配置，填真实的 Chain ID、RPC 和访问端口，再用对应网络名启动。
 
 - 同机节点只监听回环时，脚本检测 `docker0` 的地址并启动 RPC 转发。每条分片配置自己的 `relay_port`。节点在另外一台机器时，填写容器能访问的内网 RPC 地址。
 - 官方后端镜像固定为已验证可拉取的 `9.0.2`。脚本在拉取对应的官方源码前确认镜像可用。换版本时，需要让缓存中的官方源码 checkout 与版本一致。
 - 分片各自有一个后端和 PostgreSQL。脚本先在容器网络检查 `eth_chainId`，启动后端，然后等 `check_block` 的高度、哈希和交易数与节点一致。等待超时可通过 `backend_ready_timeout` 调整，默认 600 秒。
-- 全部分片后端通过验收后，才准备前端。`frontend.mode: "build"` 使用 fork 的指定 ref，通过 Buildx 构建一次，同一镜像供所有分片使用。`frontend.mode: "image"` 直接使用 `frontend.image`，适合提前在 CI 构建的镜像。已有源码检出与配置不同时，脚本提示手动切换。
+- 全部分片后端通过验收后，才准备前端。从 `frontend.repo` 拉取自定义前端仓库，按 `frontend.ref` 指定的提交或标签通过 Buildx 构建一次，同一镜像供所有分片使用。网站修改提交到该仓库后，更新 `ref` 即可指定新版本；已有源码检出与配置不同时，脚本提示手动切换。相同提交已有本地镜像时直接复用。
 - 每条分片的网页和 API 经 Caddy 共用自己的公网端口。节点 RPC、内部后端端口和数据库留在服务器内部。示例使用 HTTP，公网需要允许 TCP 8101 和 8102。
 
-成功后默认从外部浏览器打开 `http://公网IP:8101/block/11` 和 `http://公网IP:8102/block/15`。如果是新链，验收高度以配置中的 `check_block` 为准。
+成功后默认从外部浏览器打开 `http://公网IP:8101/block/30` 和 `http://公网IP:8102/block/30`。如果是新链，验收高度以配置中的 `check_block` 为准。
 
 ## 文件位置
 

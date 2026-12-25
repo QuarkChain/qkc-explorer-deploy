@@ -1,15 +1,13 @@
 {
-  "public_host": "65.108.230.142",
   "bind": "0.0.0.0",
   "is_testnet": true,
   "backend_version": "v9.0.2",
   "frontend": {
     "repo": "https://github.com/QuarkChain/modernized-qkc-frontend.git",
-    "ref": "915f5412e5e902ac88c911911884284d7ef52589",
-    "mode": "build"
+    "ref": "915f5412e5e902ac88c911911884284d7ef52589"
   },
   "shards": [
-    {"id": 110001, "name": "QKC Devnet Shard 110001", "rpc_url": "http://127.0.0.1:18545", "relay_port": 28545, "api_port": 3001, "web_port": 3101, "public_port": 8101, "check_block": 11},
-    {"id": 110002, "name": "QKC Devnet Shard 110002", "rpc_url": "http://127.0.0.1:18546", "relay_port": 28546, "api_port": 3002, "web_port": 3102, "public_port": 8102, "check_block": 15}
+    {"id": 110001, "name": "QKC Devnet Shard 110001", "rpc_url": "http://127.0.0.1:18545", "relay_port": 28545, "api_port": 3001, "web_port": 3101, "public_port": 8101, "check_block": 30},
+    {"id": 110002, "name": "QKC Devnet Shard 110002", "rpc_url": "http://127.0.0.1:18546", "relay_port": 28546, "api_port": 3002, "web_port": 3102, "public_port": 8102, "check_block": 30}
   ]
 }
