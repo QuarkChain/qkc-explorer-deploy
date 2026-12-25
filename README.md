@@ -33,7 +33,7 @@ cd qkc-explorer-deploy
 ./deploy.sh devnet
 ```
 
-By default, the frontend and backend run on the same host. On the first startup, the scripts detect the public IPv4 address through api.ipify.org and checkip.amazonaws.com and use it for both the website and the API accessed by visitors. If detection fails, check server connectivity and retry. After switching to domains, subsequent startups reuse the saved domains without detecting or replacing them with an IP address. The API address used by visitors must not be `127.0.0.1`, which points to the visitor's computer; the server proxy still uses loopback to reach the backend internally.
+By default, `public_urls` is empty, so each shard's website and browser-facing API use the detected public IPv4 address and the shard's `public_port`. On the first startup, the script looks up the public IPv4 address through api.ipify.org or checkip.amazonaws.com. If detection fails, check server connectivity and retry. You can also [start with HTTPS domains](#start-with-https-domains).
 
 For host-specific settings, copy the configuration to `networks/devnet.local.json` and edit it. This file takes precedence over the shared configuration and is ignored by Git.
 
@@ -42,13 +42,32 @@ For host-specific settings, copy the configuration to `networks/devnet.local.jso
 - Startup has five steps: validate configuration → prepare the backend → start each shard → verify blocks → start and verify the website. Logs include the network, shard, and step.
 - Each shard first verifies the RPC Chain ID, then compares the height, hash, and transaction count of `check_block`. Adjust the backend timeout with `backend_ready_timeout`, which defaults to 600 seconds.
 - After starting the website, the scripts wait up to 180 seconds for the proxied block API and HTML checks to pass before reporting completion. Open the website in a browser to confirm script execution and asset loading.
-- The example uses HTTP. Allow inbound TCP ports 8101 and 8102 for external access. After startup, open `http://<public-ip>:8101/block/30` and `http://<public-ip>:8102/block/30`.
+- For direct HTTP access, allow inbound TCP ports 8101 and 8102. After startup, open `http://<public-ip>:8101/block/30` and `http://<public-ip>:8102/block/30`.
 
 **Startup can be rerun.** It rechecks and reuses existing source, images, databases, and passwords. If fetching, building, or verification fails, fix the cause and rerun the original command.
 
-## Switch to HTTPS domains
+## Use HTTPS domains
 
-First configure domains and certificates on an external reverse proxy, forwarding each shard's entire entry point (including the website, `/api`, and `/socket`) to its `public_port`. Then update the frontends:
+Set up DNS and configure certificates on an external reverse proxy. Forward each shard's entire entry point (including the website, `/api`, and `/socket`) to its HTTP `public_port`. For the devnet example, forward `shard1.example.com` to port 8101 and `shard2.example.com` to port 8102.
+
+### Start with HTTPS domains
+
+Copy `networks/devnet.json` to `networks/devnet.local.json` and fill in `public_urls` at the top level. Use shard IDs as keys and full HTTPS origins as values.
+
+```json
+{
+  "public_urls": {
+    "110001": "https://shard1.example.com",
+    "110002": "https://shard2.example.com"
+  }
+}
+```
+
+Run `./deploy.sh devnet`. The frontends use these URLs for the website, API, and WebSocket from their first start. The initial startup still requires the public IPv4 lookup. Later startups reuse saved URLs and skip the lookup.
+
+### Switch a running deployment to HTTPS domains
+
+For a running deployment, use `domain` to update its saved URLs.
 
 ```bash
 # Share one domain and keep shard ports; HTTPS listeners must use those ports
@@ -62,7 +81,7 @@ First configure domains and certificates on an external reverse proxy, forwardin
 
 Provide domain names only, without schemes, ports, or paths. A single domain for a single shard also uses standard HTTPS port 443. The command updates website, API, and WebSocket settings to HTTPS/WSS, saves them in local deployment records, and recreates all frontend containers. There is no need to run `down` first. Backends, databases, internal ports, and Caddy routing remain unchanged, and images are not rebuilt. If the command fails, rerun it.
 
-The command verifies local entry points; it does not configure DNS, certificates, or the external proxy. Afterwards, run `./deploy.sh devnet check --public` to check the API and website through the actual HTTPS domains, then confirm in a browser.
+After startup or a domain change, run `./deploy.sh devnet check --public` to check the API and website through the actual HTTPS domains, then confirm in a browser.
 
 ## Switch networks or run several at once
 

@@ -1,5 +1,6 @@
 {
   "bind": "0.0.0.0",
+  "public_urls": {},
   "is_testnet": true,
   "backend_version": "v9.0.2",
   "frontend": {
