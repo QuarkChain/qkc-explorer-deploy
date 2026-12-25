@@ -1,0 +1,92 @@
+{
+  "bind": "0.0.0.0",
+  "public_urls": {},
+  "is_testnet": true,
+  "backend_version": "v9.0.2",
+  "frontend": {
+    "repo": "https://github.com/QuarkChain/modernized-qkc-frontend.git",
+    "ref": "915f5412e5e902ac88c911911884284d7ef52589"
+  },
+  "shards": [
+    {
+      "id": 110001,
+      "name": "QKC Testnet Shard 110001",
+      "rpc_url": "http://65.108.230.142:18545",
+      "relay_port": 28545,
+      "api_port": 3001,
+      "web_port": 3101,
+      "public_port": 8101,
+      "check_block": 30
+    },
+    {
+      "id": 110002,
+      "name": "QKC Testnet Shard 110002",
+      "rpc_url": "http://65.108.230.142:18546",
+      "relay_port": 28546,
+      "api_port": 3002,
+      "web_port": 3102,
+      "public_port": 8102,
+      "check_block": 30
+    },
+    {
+      "id": 110003,
+      "name": "QKC Testnet Shard 110003",
+      "rpc_url": "http://65.108.230.142:18547",
+      "relay_port": 28547,
+      "api_port": 3003,
+      "web_port": 3103,
+      "public_port": 8103,
+      "check_block": 30
+    },
+    {
+      "id": 110004,
+      "name": "QKC Testnet Shard 110004",
+      "rpc_url": "http://65.108.230.142:18548",
+      "relay_port": 28548,
+      "api_port": 3004,
+      "web_port": 3104,
+      "public_port": 8104,
+      "check_block": 30
+    },
+    {
+      "id": 110005,
+      "name": "QKC Testnet Shard 110005",
+      "rpc_url": "http://65.108.230.142:18549",
+      "relay_port": 28549,
+      "api_port": 3005,
+      "web_port": 3105,
+      "public_port": 8105,
+      "check_block": 30
+    },
+    {
+      "id": 110006,
+      "name": "QKC Testnet Shard 110006",
+      "rpc_url": "http://65.108.230.142:18550",
+      "relay_port": 28550,
+      "api_port": 3006,
+      "web_port": 3106,
+      "public_port": 8106,
+      "check_block": 30
+    },
+    {
+      "id": 110007,
+      "name": "QKC Testnet Shard 110007",
+      "rpc_url": "http://65.108.230.142:18551",
+      "relay_port": 28551,
+      "api_port": 3007,
+      "web_port": 3107,
+      "public_port": 8107,
+      "check_block": 30
+    },
+    {
+      "id": 110008,
+      "name": "QKC Testnet Shard 110008",
+      "rpc_url": "http://65.108.230.142:18552",
+      "relay_port": 28552,
+      "api_port": 3008,
+      "web_port": 3108,
+      "public_port": 8108,
+      "check_block": 30
+    }
+  ]
+}
