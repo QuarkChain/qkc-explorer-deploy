@@ -16,8 +16,8 @@ import time
 import urllib.request
 from urllib.parse import urlsplit
 
-# 阅读入口：main() 分发命令；up() 启动部署；uninstall() 卸载部署。
-# 功能分区：1. 配置检查；2. 源码和镜像；3. 配置生成与启动；4. 验收；5. 卸载。
+# Start here: main() dispatches commands; up() starts deployments; uninstall() removes them.
+# Sections: 1. Validation; 2. Source and images; 3. Configuration and startup; 4. Verification; 5. Uninstall.
 ROOT = Path(__file__).resolve().parents[1]
 WORK = ROOT / 'qkc'
 BACKEND = WORK / 'blockscout'
@@ -28,11 +28,11 @@ PROXY_IMAGE = 'caddy:2-alpine'
 IMAGE_RECORD = WORK / 'images.json'
 
 
-# 公共工具：执行命令、原子写入文件、生成 env 和发送 HTTP 请求。
+# Shared utilities: run commands, write files atomically, generate env files, and send HTTP requests.
 def log(message, *, network=None, shard=None, section=False, error=False):
     labels = [network] if network else []
     if shard is not None:
-        labels.append(f'分片 {shard["id"]}')
+        labels.append(f'shard {shard["id"]}')
     prefix = ''.join(f'[{label}]' for label in labels)
     output = f'{prefix} {message}' if prefix else message
     if section:
@@ -68,7 +68,7 @@ def env_file(path, values):
     for key, value in values.items():
         value = str(value)
         if any(character in value for character in "\n\r'\0"):
-            raise ValueError(f'{key} 包含不支持的 env 字符')
+            raise ValueError(f'{key} contains unsupported env characters')
         lines.append(f"{key}='{value}'")
     write(path, '\n'.join(lines) + '\n')
 
@@ -79,54 +79,54 @@ def get(url, timeout=30):
         return response.read()
 
 
-# 1. 配置检查：确定本机访问地址，校验网络、分片、端口和版本参数。
+# 1. Validation: determine the public address and validate network, shard, port, and version settings.
 def detect_public_host():
     for url in ('https://api.ipify.org', 'https://checkip.amazonaws.com'):
         try:
             address = ipaddress.IPv4Address(get(url, timeout=5).decode().strip())
             if address.is_global:
-                print(f'检测到本机公网 IPv4: {address}', flush=True)
+                print(f'Detected public IPv4 address: {address}', flush=True)
                 return str(address)
         except (OSError, ValueError, UnicodeError):
             continue
-    raise ValueError('无法自动检测公网 IPv4，请检查到 api.ipify.org 或 checkip.amazonaws.com 的网络连接后重试')
+    raise ValueError('Cannot detect the public IPv4 address; check connectivity to api.ipify.org or checkip.amazonaws.com and retry')
 
 
 def validate(config):
     if not re.fullmatch(r'[A-Za-z0-9.-]+', config['public_host']):
-        raise ValueError('public_host 应为公网 IPv4 或域名，不含协议/端口')
+        raise ValueError('public_host must be a public IPv4 address or domain without a scheme or port')
     ipaddress.IPv4Address(config.get('bind', '0.0.0.0'))
     frontend = config['frontend']
     if not frontend.get('repo') or not frontend.get('ref'):
-        raise ValueError('需填写 frontend.repo 和 frontend.ref')
+        raise ValueError('frontend.repo and frontend.ref are required')
     timeout = config.get('backend_ready_timeout', 600)
     if type(timeout) is not int or timeout < 1:
-        raise ValueError('backend_ready_timeout 必须是正整数秒')
+        raise ValueError('backend_ready_timeout must be a positive integer in seconds')
     if not config['shards']:
-        raise ValueError('至少需要一个分片')
+        raise ValueError('At least one shard is required')
     ports = set()
     chains = set()
     for shard in config['shards']:
         if not isinstance(shard['id'], int) or shard['id'] <= 0 or shard['id'] in chains:
-            raise ValueError('分片 id 必须是唯一的正整数 Chain ID')
+            raise ValueError('Shard IDs must be unique positive integer Chain IDs')
         chains.add(shard['id'])
         rpc = urlsplit(shard['rpc_url'])
         if rpc.scheme not in ('http', 'https') or not rpc.hostname or rpc.username or rpc.password:
-            raise ValueError(f'{shard["id"]}: rpc_url 需为无账户密码的 HTTP(S) 地址')
+            raise ValueError(f'{shard["id"]}: rpc_url must be an HTTP(S) URL without a username or password')
         if rpc.hostname in ('localhost', '127.0.0.1') and (rpc.scheme != 'http' or rpc.path not in ('', '/') or rpc.query):
-            raise ValueError('回环 RPC 转发仅支持 http://127.0.0.1:端口')
+            raise ValueError('Loopback RPC forwarding only supports http://127.0.0.1:<port>')
         for key in ('api_port', 'web_port', 'public_port', 'relay_port'):
             if key == 'relay_port' and rpc.hostname not in ('localhost', '127.0.0.1'):
                 continue
             port = shard[key]
             if not isinstance(port, int) or not 1 <= port <= 65535 or port in ports:
-                raise ValueError(f'{shard["id"]}: {key} 端口非法或重复')
+                raise ValueError(f'{shard["id"]}: {key} port is invalid or duplicated')
             ports.add(port)
         if not isinstance(shard['check_block'], int) or shard['check_block'] < 0:
-            raise ValueError('check_block 必须是非负整数')
+            raise ValueError('check_block must be a nonnegative integer')
 
 
-# 2. 源码和镜像：复用已有资源，记录镜像归属，避免卸载时误删共享镜像。
+# 2. Source and images: reuse resources and track image ownership to preserve shared images during uninstall.
 def repository(path, url, ref):
     if not path.exists():
         with tempfile.TemporaryDirectory(prefix='.clone-', dir=path.parent) as temporary:
@@ -136,13 +136,13 @@ def repository(path, url, ref):
             checkout.rename(path)
     origin = run('git', '-C', path, 'remote', 'get-url', 'origin', capture=True)
     if origin.removesuffix('.git') != url.removesuffix('.git'):
-        raise ValueError(f'{path}: origin 与配置不符')
+        raise ValueError(f'{path}: origin does not match the configuration')
     if run('git', '-C', path, 'status', '--porcelain', '--untracked-files=no', capture=True):
-        raise ValueError(f'{path}: 存在已修改源码，请先处理')
+        raise ValueError(f'{path}: source has local changes; resolve them first')
     revision = run('git', '-C', path, 'rev-parse', 'HEAD', capture=True)
     target = run('git', '-C', path, 'rev-parse', '--verify', ref + '^{commit}', capture=True)
     if revision != target:
-        raise ValueError(f'{path}: 当前提交与配置 {ref} 不符，请手动切换版本')
+        raise ValueError(f'{path}: current commit does not match configured ref {ref}; switch versions manually')
     return revision
 
 
@@ -153,7 +153,7 @@ def image_id(image):
         return result.stdout.strip()
     if 'No such image:' in result.stderr or 'No such object:' in result.stderr:
         return None
-    raise ValueError(f'无法检查 Docker 镜像 {image}: {result.stderr.strip()}')
+    raise ValueError(f'Cannot inspect Docker image {image}: {result.stderr.strip()}')
 
 
 def image_records():
@@ -165,7 +165,7 @@ def register_image(network, image, previous_id):
     if previous_id is None:
         installed_id = image_id(image)
         if installed_id is None:
-            raise ValueError(f'未找到刚安装的镜像 {image}')
+            raise ValueError(f'Cannot find the newly installed image {image}')
         records[image] = {'id': installed_id, 'networks': [network]}
     elif image in records and records[image]['id'] == previous_id:
         networks = records[image]['networks']
@@ -180,7 +180,7 @@ def register_image(network, image, previous_id):
 def ensure_image(network, image):
     previous_id = image_id(image)
     if previous_id is None:
-        log(f'拉取镜像：{image}', network=network)
+        log(f'Pulling image: {image}', network=network)
         run('docker', 'pull', image)
     register_image(network, image, previous_id)
 
@@ -188,21 +188,21 @@ def ensure_image(network, image):
 def prepare_backend(network, config):
     version = config.get('backend_version', DEFAULT_BACKEND_VERSION)
     if not re.fullmatch(r'v?\d+\.\d+\.\d+', version):
-        raise ValueError('backend_version 必须是正式版号，例如 v9.0.2')
+        raise ValueError('backend_version must be a stable release version, such as v9.0.2')
     version = 'v' + version.lstrip('v')
     image = 'ghcr.io/blockscout/blockscout:' + version[1:]
     try:
         ensure_image(network, image)
     except subprocess.CalledProcessError:
-        raise ValueError(f'无法拉取后端镜像 {image}，请检查镜像仓库或配置一个可用版本') from None
+        raise ValueError(f'Cannot pull backend image {image}; check the registry or configure an available version') from None
     revision = repository(BACKEND, OFFICIAL, version)
     for relative in ('docker-compose/geth.yml', 'docker-compose/services/backend.yml', 'docker-compose/services/db.yml'):
         if not (BACKEND / relative).is_file():
-            raise ValueError(f'官方版本缺少 {relative}，需要适配模板')
+            raise ValueError(f'The official release is missing {relative}; adapt the template')
     return version, revision
 
 
-# 3. 配置生成与启动：按网络和分片隔离路径、Compose 项目和数据库。
+# 3. Configuration and startup: isolate paths, Compose projects, and databases by network and shard.
 def backend_env(network, shard):
     return BACKEND / 'docker-compose/qkc-env' / network / f'{shard["id"]}.env'
 
@@ -245,13 +245,13 @@ def web_command(directory, *args):
 
 
 def gateway_address(config):
-    # 外部 RPC 直接访问；仅回环 RPC 需要探测宿主机的 Docker 网桥地址。
+    # Access external RPC directly; only loopback RPC requires detecting the host Docker bridge address.
     if not any(urlsplit(shard['rpc_url']).hostname in ('localhost', '127.0.0.1') for shard in config['shards']):
         return ''
     gateway = config.get('rpc_gateway')
     if not gateway:
         if not shutil.which('ip'):
-            raise ValueError('本机 RPC 转发需要 ip 命令，请安装 iproute2 或在网络配置中指定 rpc_gateway；外部 RPC 无需此工具')
+            raise ValueError('Local RPC forwarding requires the ip command; install iproute2 or set rpc_gateway in the network configuration. External RPC does not require this tool')
         interfaces = json.loads(run('ip', '-j', '-4', 'addr', 'show', 'dev', 'docker0', capture=True))
         gateway = next((address['local'] for interface in interfaces for address in interface['addr_info'] if address['family'] == 'inet'), '')
     ipaddress.IPv4Address(gateway)
@@ -259,7 +259,7 @@ def gateway_address(config):
 
 
 def generate_backend(network, config, version, gateway):
-    # 所有分片共用 YAML，每个分片的差异写入独立 env。
+    # All shards share one YAML file; shard-specific values go in separate env files.
     write(BACKEND / 'docker-compose/qkc-shard.yml', (ROOT / 'templates/qkc-shard.yml').read_text())
     for shard in config['shards']:
         rpc = urlsplit(shard['rpc_url'])
@@ -269,14 +269,14 @@ def generate_backend(network, config, version, gateway):
         data = postgres_path(network, shard)
         source = backend_env(network, shard)
         if source.exists():
-            # 重复部署沿用数据库密码和密钥，不能给已有数据库生成新凭据。
+            # Reuse database passwords and secrets on redeployment; existing databases must keep their original credentials.
             old = read_env(source)
             if old.get('PG_DATA') != str(data) or not old.get('DB_PASSWORD') or not old.get('SECRET_KEY_BASE'):
-                raise ValueError(f'{source}: 数据目录或凭据与现有部署不符')
+                raise ValueError(f'{source}: data directory or credentials do not match the existing deployment')
             password, secret = old['DB_PASSWORD'], old['SECRET_KEY_BASE']
         else:
             if data.exists() and any(data.iterdir()):
-                raise ValueError(f'{shard["id"]}: 已有数据库但缺少原凭据')
+                raise ValueError(f'{shard["id"]}: database exists but its original credentials are missing')
             password, secret = secrets.token_hex(32), secrets.token_hex(64)
         env_file(source, {
             'COMPOSE_PROJECT_NAME': backend_project(network, shard), 'DOCKER_TAG': version.lstrip('v'),
@@ -325,7 +325,7 @@ def generate_web(network, directory, config, image):
  }}
 }}
 ''')
-    # 每个网络共用一个 Caddy，各分片按 public_port 转发到自己的前后端。
+    # Each network shares one Caddy instance; each public_port routes to its shard frontend and backend.
     proxy_config = '\n'.join(caddy)
     web['services']['proxy'] = {'image': PROXY_IMAGE, 'network_mode': 'host', 'restart': 'unless-stopped',
                                'labels': {'org.quarkchain.explorer.config': hashlib.sha256(proxy_config.encode()).hexdigest()},
@@ -340,48 +340,48 @@ def prepare_frontend(network, config):
     image = f'qkc-explorer-frontend:{revision}'
     previous_id = image_id(image)
     if previous_id is None:
-        log('构建前端镜像，所有分片共用；下方为 Buildx 输出', network=network)
+        log('Building the frontend image shared by all shards; Buildx output follows', network=network)
         run('bash', ROOT / 'scripts/ensure-tools.sh', 'buildx')
         run('docker', 'buildx', 'build', '--load', '--progress=plain', '--build-arg',
             f'GIT_COMMIT_SHA={revision}', '-t', image, FRONTEND)
     else:
-        log(f'复用前端镜像：{image}', network=network)
+        log(f'Reusing frontend image: {image}', network=network)
     register_image(network, image, previous_id)
     return image, revision
 
 
 def up(network, directory, config, manifest):
-    # 启动步骤 1：检查配置和已有资源，防止接管其他部署或混用分片数据。
-    log('部署 1/5：检查配置和已有资源', network=network, section=True)
+    # Startup step 1: validate configuration and existing resources to avoid taking over other deployments or mixing shard data.
+    log('Deployment 1/5: checking configuration and existing resources', network=network, section=True)
     validate(config)
     if manifest and manifest['phase'] == 'uninstalling':
-        raise ValueError(f'上次卸载未完成，请先运行 ./deploy.sh {network} uninstall，再重新启动')
+        raise ValueError(f'The previous uninstall is incomplete; run ./deploy.sh {network} uninstall before starting again')
     if manifest is None:
         projects = [backend_project(network, shard) for shard in config['shards']] + [f'qkc-{network}-web']
         for project in projects:
             if any(project_resources(project, resource) for resource in ('container', 'volume', 'network')):
-                raise ValueError(f'{project}: 已有其他部署资源，不能接管')
+                raise ValueError(f'{project}: resources belong to another deployment and cannot be taken over')
         manifest = {}
     else:
         old_ids = {shard['id'] for shard in manifest['config']['shards']}
         if old_ids != {shard['id'] for shard in config['shards']}:
-            raise ValueError('已有部署的分片集合变了，请使用独立网络名或先卸载原部署')
+            raise ValueError('The shard set differs from the existing deployment; use a separate network name or uninstall the original deployment first')
 
     manifest.update(phase='preparing', config=config)
     save(directory / 'manifest.json', manifest)
 
-    # 启动步骤 2：准备后端镜像和源码，生成公共 YAML 与各分片 env。
-    log('部署 2/5：准备后端镜像、源码和分片配置', network=network, section=True)
+    # Startup step 2: prepare the backend image and source, shared YAML, and shard env files.
+    log('Deployment 2/5: preparing backend image, source, and shard configuration', network=network, section=True)
     version, backend_sha = prepare_backend(network, config)
-    log(f'后端版本 {version}，源码提交 {backend_sha}', network=network)
+    log(f'Backend version {version}, source commit {backend_sha}', network=network)
     gateway = gateway_address(config)
     generate_backend(network, config, version, gateway)
     manifest.update(phase='backend-starting', backend_version=version, backend_sha=backend_sha)
     save(directory / 'manifest.json', manifest)
-    # 启动步骤 3：逐分片检查 RPC 的 Chain ID，启动数据库和索引后端。
-    log('部署 3/5：逐分片启动后端', network=network, section=True)
+    # Startup step 3: verify each shard RPC Chain ID and start its database and indexing backend.
+    log('Deployment 3/5: starting backends for each shard', network=network, section=True)
     for shard in config['shards']:
-        log('准备后端服务和依赖镜像', network=network, shard=shard, section=True)
+        log('Preparing backend services and dependency images', network=network, shard=shard, section=True)
         resolved = json.loads(backend_command(network, shard, '--profile', 'relay', '--profile', 'tools',
                                                'config', '--format', 'json', capture=True))
         services = ['backend', 'db', 'db-init', 'redis-db', 'rpc-check']
@@ -393,48 +393,48 @@ def up(network, directory, config, manifest):
             backend_command(network, shard, '--profile', 'relay', 'up', '-d', '--pull', 'never', 'rpc-forward')
         elif backend_command(network, shard, '--profile', 'relay', 'ps', '-q', 'rpc-forward', capture=True):
             backend_command(network, shard, '--profile', 'relay', 'stop', 'rpc-forward')
-        log('校验 RPC Chain ID；下方为校验容器输出', network=network, shard=shard)
+        log('Verifying RPC Chain ID; verification container output follows', network=network, shard=shard)
         backend_command(network, shard, '--profile', 'tools', 'run', '--rm', '--no-deps', '--pull', 'never', 'rpc-check')
-        log('启动数据库、Redis 和后端；下方为 Compose 输出', network=network, shard=shard)
+        log('Starting the database, Redis, and backend; Compose output follows', network=network, shard=shard)
         backend_command(network, shard, 'up', '-d', '--pull', 'never', 'backend')
 
-    # 启动步骤 4：等待所有分片的验收区块与 RPC 一致，再进入前端部署。
-    log('部署 4/5：等待后端索引并验收区块', network=network, section=True)
+    # Startup step 4: wait for every shard verification block to match RPC before deploying the frontend.
+    log('Deployment 4/5: waiting for backend indexing and verifying blocks', network=network, section=True)
     deadline = time.monotonic() + config.get('backend_ready_timeout', 600)
     for shard in config['shards']:
-        log(f'等待区块 {shard["check_block"]} 完成索引', network=network, shard=shard)
+        log(f'Waiting for block {shard["check_block"]} to be indexed', network=network, shard=shard)
         wait_for_backend(network, shard, deadline)
     manifest['phase'] = 'backend-ready'
     save(directory / 'manifest.json', manifest)
 
-    # 启动步骤 5：构建或复用前端镜像，生成代理配置，启动网页并输出访问地址。
-    log('部署 5/5：准备前端镜像并启动网页和代理', network=network, section=True)
+    # Startup step 5: build or reuse the frontend image, generate proxy configuration, start the website, and print URLs.
+    log('Deployment 5/5: preparing the frontend image and starting the website and proxy', network=network, section=True)
     image, revision = prepare_frontend(network, config)
-    log(f'前端源码提交 {revision}', network=network)
+    log(f'Frontend source commit {revision}', network=network)
     ensure_image(network, PROXY_IMAGE)
     generate_web(network, directory, config, image)
     manifest.update(frontend_image=image, frontend_sha=revision)
     save(directory / 'manifest.json', manifest)
     web_command(directory, 'config', '--quiet')
-    log('启动全部前端和 Caddy；下方为 Compose 输出', network=network)
+    log('Starting all frontends and Caddy; Compose output follows', network=network)
     web_command(directory, 'up', '-d', '--pull', 'never')
     wait_for_web(network, config)
     manifest['phase'] = 'started'
     save(directory / 'manifest.json', manifest)
     status(network, directory, config)
-    log('部署完成：后端、代理 API 和网页均已验收', network=network, section=True)
+    log('Deployment complete: backend, proxied API, and website checks passed', network=network, section=True)
     for shard in config['shards']:
         log(public_url(config, shard), network=network, shard=shard)
 
 
-# 4. 状态与验收：通过 RPC 和浏览器 API 比较同一高度的区块。
+# 4. Status and verification: compare blocks at the same height using RPC and the explorer API.
 def status(network, directory, config):
     for shard in config['shards']:
         if backend_env(network, shard).exists():
-            log('后端容器状态', network=network, shard=shard, section=True)
+            log('Backend container status', network=network, shard=shard, section=True)
             backend_command(network, shard, '--profile', 'relay', 'ps', '-a')
     if (directory / 'web/compose.json').exists():
-        log('全部前端和 Caddy 容器状态', network=network, section=True)
+        log('All frontend and Caddy container statuses', network=network, section=True)
         web_command(directory, 'ps', '-a')
 
 
@@ -450,18 +450,18 @@ def rpc_block(network, shard):
     block = json.loads(run('docker', 'run', '--rm', '--pull', 'never', '--network', backend_project(network, shard) + '_default',
                            'python:3.12-alpine', 'python', '-c', code, shard['effective_rpc_url'], payload, capture=True))
     if not block:
-        raise ValueError(f'{shard["id"]}: RPC 尚无验收区块 {shard["check_block"]}')
+        raise ValueError(f'{shard["id"]}: RPC does not yet have verification block {shard["check_block"]}')
     return block
 
 
 def check_block(origin, shard, block):
-    # 同时核对区块哈希、高度和交易数量。
+    # Verify block hash, height, and transaction count together.
     url = f'{origin}/api/v2/blocks/{shard["check_block"]}'
     result = json.loads(get(url, timeout=5))
     if (result['hash'].lower() != block['hash'].lower()
             or int(result['height']) != int(block['number'], 16)
             or int(result['transactions_count']) != len(block['transactions'])):
-        raise ValueError('区块高度、哈希或交易数不匹配')
+        raise ValueError('Block height, hash, or transaction count does not match')
     return result['hash']
 
 
@@ -474,13 +474,13 @@ def wait_for_backend(network, shard, deadline):
             if block is None:
                 block = rpc_block(network, shard)
             block_hash = check_block(origin, shard, block)
-            log(f'区块 {shard["check_block"]} 验收通过，哈希 {block_hash}', network=network, shard=shard)
+            log(f'Block {shard["check_block"]} verified, hash {block_hash}', network=network, shard=shard)
             return
         except (OSError, ValueError, KeyError, TypeError, subprocess.CalledProcessError) as error:
             if time.monotonic() >= deadline:
-                raise ValueError(f'{shard["id"]}: 等待后端超时，{error}。修复后重新运行启动命令') from None
+                raise ValueError(f'{shard["id"]}: Timed out waiting for the backend: {error}. Fix the issue and rerun the startup command') from None
             if time.monotonic() >= next_report:
-                log(f'仍在等待区块 {shard["check_block"]}，最近一次检查：{error}', network=network, shard=shard)
+                log(f'Still waiting for block {shard["check_block"]}; latest check: {error}', network=network, shard=shard)
                 next_report = time.monotonic() + 30
             time.sleep(3)
 
@@ -490,19 +490,19 @@ def wait_for_web(network, config):
     host = '127.0.0.1' if bind == '0.0.0.0' else bind
     deadline = time.monotonic() + 180
     for shard in config['shards']:
-        log('等待代理 API 和网页可用', network=network, shard=shard)
+        log('Waiting for the proxied API and website', network=network, shard=shard)
         block = rpc_block(network, shard)
         while True:
             try:
                 origin = f'http://{host}:{shard["public_port"]}'
                 check_block(origin, shard, block)
                 if b'<html' not in get(f'{origin}/block/{shard["check_block"]}', timeout=5).lower():
-                    raise ValueError('前端没有返回 HTML')
-                log('代理 API 与网页验收通过', network=network, shard=shard)
+                    raise ValueError('The frontend did not return HTML')
+                log('Proxied API and website checks passed', network=network, shard=shard)
                 break
             except (OSError, ValueError, KeyError, TypeError) as error:
                 if time.monotonic() >= deadline:
-                    raise ValueError(f'{shard["id"]}: 网页启动验收超时：{error}。请运行 ./deploy.sh {network} logs 排查后重试') from None
+                    raise ValueError(f'{shard["id"]}: Website startup verification timed out: {error}. Run ./deploy.sh {network} logs to investigate, then retry') from None
                 time.sleep(3)
 
 
@@ -512,33 +512,33 @@ def domain_urls(config, domains):
         labels = domain.split('.')
         if (len(domain) > 253 or len(labels) < 2 or labels[-1].isdigit()
                 or any(not re.fullmatch(r'[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?', label) for label in labels)):
-            raise ValueError(f'域名非法：{domain}，只填域名，不含协议、端口或路径')
+            raise ValueError(f'Invalid domain: {domain}; provide only a domain without a scheme, port, or path')
     shards = config['shards']
     if len(domains) == len(shards) and len(set(domains)) == len(domains):
         return {str(shard['id']): f'https://{domain}' for shard, domain in zip(shards, domains)}
     if len(domains) == 1:
         return {str(shard['id']): f'https://{domains[0]}:{shard["public_port"]}' for shard in shards}
-    raise ValueError('请提供一个共用域名，或按分片配置顺序为每个分片提供一个不同的域名')
+    raise ValueError('Provide one shared domain or a distinct domain for each shard in configuration order')
 
 
 def update_domain(network, directory, manifest, urls):
     if manifest['phase'] == 'uninstalling':
-        raise ValueError('上次卸载未完成，请先完成卸载')
+        raise ValueError('The previous uninstall is incomplete; finish it first')
     if not manifest.get('frontend_image') or not (directory / 'web/compose.json').is_file():
-        raise ValueError('前端尚未部署，请先运行启动命令')
+        raise ValueError('The frontend is not deployed; run the startup command first')
 
-    log('更新域名 1/3：保存各分片的 HTTPS 地址和前端配置', network=network, section=True)
+    log('Domain update 1/3: saving shard HTTPS URLs and frontend configuration', network=network, section=True)
     config = dict(manifest['config'], public_urls=urls)
     manifest.update(config=config, phase='frontend-updating')
     save(directory / 'manifest.json', manifest)
     generate_web(network, directory, config, manifest['frontend_image'])
 
-    log('更新域名 2/3：重新创建前端容器，后端和数据库保持运行', network=network, section=True)
+    log('Domain update 2/3: recreating frontend containers while backends and databases keep running', network=network, section=True)
     services = [f'web-{shard["id"]}' for shard in config['shards']]
     web_command(directory, 'config', '--quiet')
     web_command(directory, 'up', '-d', '--no-deps', '--force-recreate', '--pull', 'never', *services)
 
-    log('更新域名 3/3：验收本机统一入口并输出访问地址', network=network, section=True)
+    log('Domain update 3/3: verifying local entry points and printing URLs', network=network, section=True)
     wait_for_web(network, config)
     manifest['phase'] = 'started'
     save(directory / 'manifest.json', manifest)
@@ -547,7 +547,7 @@ def update_domain(network, directory, manifest, urls):
 
 
 def check(config, network, public):
-    log(f'验收：{"公网 API 和网页" if public else "后端 API"}', network=network, section=True)
+    log(f'Verifying: {"public API and website" if public else "backend API"}', network=network, section=True)
     failures = []
     for shard in config['shards']:
         try:
@@ -556,21 +556,21 @@ def check(config, network, public):
                       else f'http://127.0.0.1:{shard["api_port"]}')
             block_hash = check_block(origin, shard, block)
             if public and b'<html' not in get(f'{origin}/block/{shard["check_block"]}').lower():
-                raise ValueError('前端没有返回 HTML')
-            log(f'{"公网 API 与 HTML" if public else "API"} 验收通过，区块 {shard["check_block"]}，哈希 {block_hash}', network=network, shard=shard)
+                raise ValueError('The frontend did not return HTML')
+            log(f'{"Public API and HTML" if public else "API"} checks passed, block {shard["check_block"]}, hash {block_hash}', network=network, shard=shard)
         except (ValueError, KeyError, OSError, subprocess.CalledProcessError, TypeError) as error:
             failures.append(str(shard['id']))
-            log(f'验收失败：{error}', network=network, shard=shard, error=True)
+            log(f'Verification failed: {error}', network=network, shard=shard, error=True)
     if failures:
-        raise ValueError('未通过分片: ' + ', '.join(failures))
+        raise ValueError('Failed shards: ' + ', '.join(failures))
 
 
-# 5. 卸载清理：只操作部署目录和当前网络登记的资源。
+# 5. Uninstall: operate only on the deployment directory and resources registered to the current network.
 def remove_tree(path):
     if not path.exists() and not path.is_symlink():
         return
     if path.resolve() != path or not path.is_relative_to(WORK):
-        raise ValueError(f'拒绝删除部署目录之外或经过符号链接的路径: {path}')
+        raise ValueError(f'Refusing to delete a path outside the deployment directory or through a symbolic link: {path}')
     shutil.rmtree(path)
 
 
@@ -586,7 +586,7 @@ def remove_images(network):
             del records[image]
         elif run('docker', 'container', 'ls', '--all', '--quiet', '--filter',
                  f'ancestor={record["id"]}', capture=True):
-            log(f'镜像仍有容器引用，保留 {image}', network=network)
+            log(f'Image is still referenced by containers; keeping {image}', network=network)
             continue
         else:
             run('docker', 'image', 'rm', image)
@@ -598,90 +598,90 @@ def remove_images(network):
 
 def uninstall(network, directory, config):
     save(directory / 'manifest.json', {'phase': 'uninstalling', 'config': config})
-    # 卸载步骤 1：按 Compose 项目移除本网络的容器、网络和卷。
-    log('卸载 1/4：移除容器、网络和卷', network=network, section=True)
+    # Uninstall step 1: remove this network containers, networks, and volumes by Compose project.
+    log('Uninstall 1/4: removing containers, networks, and volumes', network=network, section=True)
     projects = [f'qkc-{network}-web'] + [backend_project(network, shard) for shard in config['shards']]
     for project in projects:
-        log(f'清理 Compose 项目：{project}', network=network)
+        log(f'Cleaning up Compose project: {project}', network=network)
         for resource, flags in (('container', ['-f']), ('network', []), ('volume', [])):
             ids = project_resources(project, resource)
             if ids:
                 run('docker', resource, 'rm', *flags, *ids)
 
-    # 卸载步骤 2：删除各分片数据库和生成的 env。
-    log('卸载 2/4：删除数据库和分片配置', network=network, section=True)
+    # Uninstall step 2: delete shard databases and generated env files.
+    log('Uninstall 2/4: deleting databases and shard configuration', network=network, section=True)
     for shard in config['shards']:
-        log('删除数据库目录', network=network, shard=shard)
+        log('Deleting database directory', network=network, shard=shard)
         remove_tree(postgres_path(network, shard))
     remove_tree(WORK / 'data' / network)
     envs = BACKEND / 'docker-compose/qkc-env'
     remove_tree(envs / network)
-    # 卸载步骤 3：清理不再共享的受管镜像和本网络部署记录。
-    log('卸载 3/4：清理受管镜像和部署记录', network=network, section=True)
+    # Uninstall step 3: remove managed images no longer shared and this network deployment records.
+    log('Uninstall 3/4: removing managed images and deployment records', network=network, section=True)
     remove_images(network)
     remove_tree(directory)
 
-    # 卸载步骤 4：最后一个网络卸载后，清理公共配置和空目录。
-    log('卸载 4/4：清理闲置公共配置和空目录', network=network, section=True)
+    # Uninstall step 4: remove shared configuration and empty directories after the last network is uninstalled.
+    log('Uninstall 4/4: removing unused shared configuration and empty directories', network=network, section=True)
     if not any((WORK / 'deployments').glob('*/manifest.json')):
         (BACKEND / 'docker-compose/qkc-shard.yml').unlink(missing_ok=True)
     for parent in (envs, WORK / 'deployments', WORK / 'data'):
         if parent.is_dir() and not any(parent.iterdir()):
             parent.rmdir()
-    log('卸载完成', network=network, section=True)
+    log('Uninstall complete', network=network, section=True)
 
 
 def uninstall_all():
     for directory in (WORK / 'deployments').glob('*'):
         if directory.is_dir() and not (directory / 'manifest.json').is_file():
-            raise ValueError(f'{directory}: 缺少部署记录，请手工恢复 manifest.json 后再卸载')
+            raise ValueError(f'{directory}: deployment records are missing; restore manifest.json manually before uninstalling')
     for directory in (BACKEND / 'docker-compose/qkc-env').glob('*'):
         if directory.is_dir() and not (WORK / 'deployments' / directory.name / 'manifest.json').is_file():
-            raise ValueError(f'{directory.name}: 分片 env 仍存在但部署记录丢失，请手工恢复 manifest.json 后再卸载')
-    log('完整卸载 1/3：卸载全部已登记网络', section=True)
+            raise ValueError(f'{directory.name}: shard env files exist but deployment records are missing; restore manifest.json manually before uninstalling')
+    log('Full uninstall 1/3: uninstalling all registered networks', section=True)
     for path in sorted((WORK / 'deployments').glob('*/manifest.json')):
         manifest = json.loads(path.read_text())
         uninstall(path.parent.name, path.parent, manifest['config'])
 
-    log('完整卸载 2/3：清理剩余受管镜像', section=True)
+    log('Full uninstall 2/3: removing remaining managed images', section=True)
     networks = {network for record in image_records().values() for network in record['networks']}
     for network in sorted(networks):
         remove_images(network)
 
-    log('完整卸载 3/3：删除 qkc/，包括下载的前后端 Git 仓库', section=True)
+    log('Full uninstall 3/3: deleting qkc/, including downloaded backend and frontend Git repositories', section=True)
     remove_tree(WORK)
-    log('完整卸载完成，系统软件和部署脚本仓库保留', section=True)
+    log('Full uninstall complete; system software and the deployment scripts repository are preserved', section=True)
 
 
-# 命令入口：检查宿主机环境，然后根据 action 分发到对应功能。
+# Command entry point: check host prerequisites, then dispatch by action.
 def main():
-    # 入口步骤 1：解析命令，确认网络名和配置文件。
-    parser = argparse.ArgumentParser(description='部署或卸载 QKC 浏览器')
-    parser.add_argument('network', help='网络名；填写 uninstall 表示完整卸载全部网络和下载的源码')
+    # Entry step 1: parse the command and resolve the network name and configuration file.
+    parser = argparse.ArgumentParser(description='Deploy or uninstall the QKC block explorer')
+    parser.add_argument('network', help='Network name; use uninstall to remove all networks and downloaded source')
     parser.add_argument('action', nargs='?', default='up', choices=['up', 'uninstall', 'status', 'logs', 'check', 'down', 'domain'])
     parser.add_argument('--public', action='store_true')
-    parser.add_argument('--domain', nargs='+', help='domain 命令使用：一个共用域名保留分片端口；多个域名按分片顺序使用 HTTPS 443')
+    parser.add_argument('--domain', nargs='+', help='For the domain command: one shared domain keeps shard ports; multiple domains use HTTPS 443 in shard order')
     args = parser.parse_args()
     network = args.network
     full_uninstall = network == 'uninstall'
     if full_uninstall and (args.action != 'up' or args.public or args.domain):
-        parser.error('完整卸载命令为 ./deploy.sh uninstall，不需要其他参数')
+        parser.error('Use ./deploy.sh uninstall for a full uninstall, without additional arguments')
     if (args.action == 'domain') != bool(args.domain):
-        parser.error('更新域名请使用 ./deploy.sh <网络> domain --domain <域名>')
+        parser.error('To update domains, use ./deploy.sh <network> domain --domain <domain>')
     action = 'uninstall' if full_uninstall else args.action
     if not re.fullmatch(r'[a-z][a-z0-9-]*', network):
-        raise ValueError('非法网络名')
+        raise ValueError('Invalid network name')
     source = ROOT / 'networks' / f'{network}.local.json'
     if not source.is_file():
         source = ROOT / 'networks' / f'{network}.json'
     if action == 'up' and not source.is_file():
-        raise ValueError(f'找不到网络配置: networks/{network}.json')
+        raise ValueError(f'Network configuration not found: networks/{network}.json')
     if action == 'uninstall' and not WORK.exists():
-        log('没有部署资源需要清理')
+        log('No deployment resources to clean up')
         return
 
-    # 入口步骤 2：只检查工具；加锁防止多个命令同时修改部署资源。
-    log(f'执行命令：{action}；检查宿主机环境', network='全部网络' if full_uninstall else network, section=True)
+    # Entry step 2: check tools and acquire a lock to prevent concurrent changes to deployment resources.
+    log(f'Running command: {action}; checking host prerequisites', network='all networks' if full_uninstall else network, section=True)
     mode = 'base' if action == 'up' else ('uninstall' if action == 'uninstall' else 'runtime')
     run('bash', ROOT / 'scripts/ensure-tools.sh', mode)
     directory = WORK / 'deployments' / network
@@ -691,11 +691,11 @@ def main():
         if full_uninstall:
             uninstall_all()
             return
-        # 入口步骤 3：读取本地部署记录，执行启动、卸载、状态或验收命令。
+        # Entry step 3: read local deployment records and execute startup, uninstall, status, or verification commands.
         manifest_path = directory / 'manifest.json'
         manifest = json.loads(manifest_path.read_text()) if manifest_path.is_file() else None
         if args.action == 'up':
-            log(f'读取网络配置：{source.name}', network=network)
+            log(f'Reading network configuration: {source.name}', network=network)
             config = json.loads(source.read_text())
             if manifest and manifest['config'].get('public_urls'):
                 config['public_urls'] = manifest['config']['public_urls']
@@ -706,15 +706,15 @@ def main():
             up(network, directory, config, manifest)
         elif manifest is None and args.action == 'uninstall':
             if directory.exists() or (BACKEND / 'docker-compose/qkc-env' / network).exists():
-                raise ValueError(f'{network}: 缺少部署记录，请手工恢复 manifest.json 后再卸载')
+                raise ValueError(f'{network}: deployment records are missing; restore manifest.json manually before uninstalling')
             remove_images(network)
-            log('没有已登记的部署，受管镜像清理完成', network=network)
+            log('No registered deployment; managed image cleanup complete', network=network)
         elif manifest is None:
-            raise ValueError(f'{network} 没有已登记的部署，请先运行启动命令')
+            raise ValueError(f'{network} has no registered deployment; run the startup command first')
         elif args.action == 'uninstall':
             uninstall(network, directory, manifest['config'])
         elif args.action == 'status':
-            log('部署记录阶段：' + manifest['phase'], network=network)
+            log('Deployment phase: ' + manifest['phase'], network=network)
             status(network, directory, manifest['config'])
         elif args.action == 'check':
             check(manifest['config'], network, args.public)
@@ -727,28 +727,28 @@ def main():
 
 
 def manage(network, directory, config, action):
-    """查看各项目日志，或停止服务并保留数据库和部署配置。"""
-    operation = '查看最近 100 行日志' if action == 'logs' else '停止服务并保留数据'
+    """Show project logs, or stop services while preserving databases and deployment configuration."""
+    operation = 'Showing the last 100 log lines' if action == 'logs' else 'Stopping services while preserving data'
     log(operation, network=network, section=True)
     failures = []
     if (directory / 'web/compose.json').exists():
         try:
-            log(f'前端和 Caddy：{operation}', network=network, section=True)
+            log(f'Frontend and Caddy: {operation}', network=network, section=True)
             web_command(directory, *(['logs', '--tail', '100'] if action == 'logs' else ['down']))
         except subprocess.CalledProcessError:
             failures.append('web')
     for shard in config['shards']:
         if backend_env(network, shard).exists():
             try:
-                log(f'后端：{operation}', network=network, shard=shard, section=True)
+                log(f'Backend: {operation}', network=network, shard=shard, section=True)
                 command = ('--profile', 'relay', 'logs', '--tail', '100') if action == 'logs' else (
                     '--profile', 'relay', '--profile', 'tools', 'down')
                 backend_command(network, shard, *command)
             except subprocess.CalledProcessError:
                 failures.append(str(shard['id']))
     if failures:
-        raise ValueError('命令失败项目: ' + ', '.join(failures))
-    log('日志输出完成' if action == 'logs' else '服务已停止，数据和配置已保留', network=network, section=True)
+        raise ValueError('Projects with failed commands: ' + ', '.join(failures))
+    log('Log output complete' if action == 'logs' else 'Services stopped; data and configuration preserved', network=network, section=True)
 
 
 if __name__ == '__main__':
@@ -756,11 +756,11 @@ if __name__ == '__main__':
     try:
         main()
     except subprocess.CalledProcessError as error:
-        print(f'外部命令失败（退出码 {error.returncode}）。修复后重新执行原命令。', file=sys.stderr)
+        print(f'External command failed (exit code {error.returncode}). Fix the issue and rerun the original command.', file=sys.stderr)
         sys.exit(1)
     except PermissionError as error:
-        print(f'权限不足：{error}。请使用 sudo 手工重新运行同一条命令。', file=sys.stderr)
+        print(f'Permission denied: {error}. Rerun the same command manually with sudo.', file=sys.stderr)
         sys.exit(1)
     except (ValueError, KeyError, OSError) as error:
-        print(f'部署失败: {error}', file=sys.stderr)
+        print(f'Deployment failed: {error}', file=sys.stderr)
         sys.exit(1)
